@@ -1,0 +1,68 @@
+---
+# ============================================
+# NGINX ROLE DEFAULTS
+# ============================================
+# Ces valeurs peuvent être surchargées dans inventory/<env>/group_vars/
+
+# Configuration générale Nginx
+nginx_config_path: /etc/nginx/nginx.conf
+nginx_sites_dir: /etc/nginx/conf.d
+nginx_log_dir: /var/log/nginx
+nginx_pid_file: /var/run/nginx.pid
+
+# Worker config
+nginx_worker_processes: "auto"
+nginx_worker_connections: 1024
+
+# Buffer & timeouts
+nginx_client_max_body_size: "10M"
+nginx_client_body_buffer_size: "128k"
+nginx_keepalive_timeout: 65
+nginx_proxy_connect_timeout: "60s"
+nginx_proxy_send_timeout: "60s"
+nginx_proxy_read_timeout: "60s"
+
+# Rate limiting (en cohérence avec inventory)
+nginx_rate_limit_api: "10r/s"
+nginx_rate_limit_auth: "1r/s"
+nginx_rate_limit_burst_api: 20
+nginx_rate_limit_burst_auth: 3
+nginx_max_connections_per_ip: 10
+
+# Hash tables (évite les warnings)
+nginx_types_hash_max_size: 4096
+nginx_types_hash_bucket_size: 64
+nginx_server_names_hash_bucket_size: 128
+
+# Gzip
+nginx_gzip_enabled: true
+nginx_gzip_types:
+  - text/plain
+  - text/css
+  - text/xml
+  - text/javascript
+  - application/json
+  - application/javascript
+  - application/xml+rss
+  - application/atom+xml
+
+# Backend
+nginx_backend_host: "127.0.0.1"
+nginx_backend_port: 3000
+nginx_backend_keepalive: 64
+
+# SSL paths (sera populated par Certbot)
+nginx_ssl_cert_path: "/etc/letsencrypt/live/{{ domain }}/fullchain.pem"
+nginx_ssl_key_path: "/etc/letsencrypt/live/{{ domain }}/privkey.pem"
+
+# Security headers
+nginx_security_headers:
+  - 'Strict-Transport-Security "max-age=31536000; includeSubDomains" always'
+  - 'X-Content-Type-Options "nosniff" always'
+  - 'X-Frame-Options "DENY" always'
+  - 'X-XSS-Protection "1; mode=block" always'
+  - 'Referrer-Policy "strict-origin-when-cross-origin" always'
+  - 'Permissions-Policy "camera=(), microphone=(), geolocation=()" always'
+
+# Webroot pour Let's Encrypt
+nginx_acme_webroot: "{{ ssl_webroot_path }}"

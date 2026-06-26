@@ -1,0 +1,450 @@
+---
+# ============================================
+# MAINTENANCE PLAYBOOK
+# ============================================
+# Routine maintenance tasks. Use specific tags to run only what you need.
+# 
+# Available operations:
+#   --tags update-system       Update OS packages
+#   --tags renew-ssl           Force SSL renewal
+#   --tags cleanup-docker      Clean unused Docker resources
+#   --tags backup-db           Create RDS snapshot
+#   --tags list-backups        List existing snapshots
+#   --tags restart-nginx       Restart Nginx
+#   --tags restart-app         Restart application containers
+#   --tags rotate-logs         Force log rotation
+#   --tags disk-cleanup        Free disk space
+#   --tags status              Display system status
+#
+# Usage:
+#   ansible-playbook -i inventory/dev playbooks/maintenance.yml --tags status
+#   ansible-playbook -i inventory/dev playbooks/maintenance.yml --tags update-system,cleanup-docker
+#   ansible-playbook -i inventory/production playbooks/maintenance.yml --tags backup-db
+
+- name: "Maintenance | System operations"
+  hosts: webservers
+  gather_facts: true
+  become: false
+  
+  vars_files:
+    - ../vars/secrets.yml
+  
+  pre_tasks:
+    - name: "Pre-flight | Verify connectivity"
+      ansible.builtin.ping:
+      tags: [always]
+    
+    # ============================================
+    # PROTECTION PRODUCTION
+    # ============================================
+    - name: "Pre-flight | Production maintenance confirmation"
+      ansible.builtin.pause:
+        prompt: |
+          
+          WARNING: You are about to run maintenance on PRODUCTION
+          
+          Environment: {{ env_name }}
+          Tasks: {{ ansible_run_tags | join(', ') if ansible_run_tags else 'all (DANGEROUS)' }}
+          
+          Type 'yes' to continue
+      register: prod_confirm
+      when: 
+        - env_name == "production"
+        - "'status' not in ansible_run_tags"  # Skip prompt for read-only ops
+      tags: [always]
+    
+    - name: "Pre-flight | Abort if not confirmed"
+      ansible.builtin.fail:
+        msg: "Maintenance cancelled by user"
+      when:
+        - env_name == "production"
+        - "'status' not in ansible_run_tags"
+        - prod_confirm.user_input | default('') != "yes"
+      tags: [always]
+    
+    - name: "Pre-flight | Display context"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "MAINTENANCE - {{ env_name | upper }}"
+          - "================================"
+          - "Host: {{ inventory_hostname }}"
+          - "Tags: {{ ansible_run_tags | join(', ') }}"
+          - "================================"
+      tags: [always]
+  
+  tasks:
+    # ============================================
+    # SYSTEM STATUS (read-only, safe)
+    # ============================================
+    - name: "Maintenance | Display system status"
+      block:
+        - name: "Status | Get uptime"
+          ansible.builtin.command: uptime
+          register: uptime_info
+          changed_when: false
+        
+        - name: "Status | Get disk usage"
+          ansible.builtin.command: df -h /
+          register: disk_info
+          changed_when: false
+        
+        - name: "Status | Get memory usage"
+          ansible.builtin.command: free -h
+          register: memory_info
+          changed_when: false
+        
+        - name: "Status | Get Docker containers"
+          ansible.builtin.shell: |
+            docker ps --format "{% raw %}{{.Names}} - {{.Status}} - {{.Ports}}{% endraw %}"
+          become: true
+          become_user: ec2-user
+          register: containers_info
+          changed_when: false
+        
+        - name: "Status | Get Nginx status"
+          ansible.builtin.command: systemctl status nginx --no-pager
+          register: nginx_info
+          become: true
+          changed_when: false
+          failed_when: false
+        
+        - name: "Status | Get SSL certificate expiry"
+          ansible.builtin.shell: |
+            echo | openssl s_client -connect localhost:443 2>/dev/null \
+              | openssl x509 -noout -dates 2>/dev/null \
+              || echo "Cannot check certificate"
+          register: ssl_info
+          become: true
+          changed_when: false
+        
+        - name: "Status | Display all info"
+          ansible.builtin.debug:
+            msg:
+              - "================================"
+              - "SYSTEM STATUS"
+              - "================================"
+              - "Uptime: {{ uptime_info.stdout }}"
+              - ""
+              - "Disk usage:"
+              - "{{ disk_info.stdout_lines }}"
+              - ""
+              - "Memory:"
+              - "{{ memory_info.stdout_lines }}"
+              - ""
+              - "Containers:"
+              - "{{ containers_info.stdout_lines }}"
+              - ""
+              - "SSL Certificate:"
+              - "{{ ssl_info.stdout_lines }}"
+              - ""
+              - "Nginx: {{ 'active' if nginx_info.rc == 0 else 'inactive' }}"
+              - "================================"
+      tags: [status]
+    
+    # ============================================
+    # UPDATE SYSTEM PACKAGES
+    # ============================================
+    - name: "Maintenance | Update system packages"
+      block:
+        - name: "Update | Update all OS packages"
+          ansible.builtin.dnf:
+            name: "*"
+            state: latest
+          become: true
+          register: update_result
+        
+        - name: "Update | Check if reboot required"
+          ansible.builtin.shell: |
+            needs-restarting -r 2>&1 | grep -q "Reboot is required" && echo "yes" || echo "no"
+          register: reboot_check
+          become: true
+          changed_when: false
+          failed_when: false
+        
+        - name: "Update | Display update result"
+          ansible.builtin.debug:
+            msg:
+              - "System updated"
+              - "Reboot required: {{ reboot_check.stdout }}"
+              - "{{ 'A reboot is recommended' if reboot_check.stdout == 'yes' else '✓ No reboot needed' }}"
+      tags: [update-system]
+    
+    # ============================================
+    # SSL RENEWAL
+    # ============================================
+    - name: "Maintenance | Force SSL renewal"
+      block:
+        - name: "SSL | Check current expiry date"
+          ansible.builtin.shell: |
+            openssl x509 -in /etc/letsencrypt/live/{{ domain }}/fullchain.pem -noout -enddate
+          register: ssl_before
+          become: true
+          changed_when: false
+        
+        - name: "SSL | Force certificate renewal"
+          ansible.builtin.command: certbot renew --force-renewal
+          become: true
+          register: renew_result
+          changed_when: "'renewed' in renew_result.stdout"
+        
+        - name: "SSL | Check new expiry date"
+          ansible.builtin.shell: |
+            openssl x509 -in /etc/letsencrypt/live/{{ domain }}/fullchain.pem -noout -enddate
+          register: ssl_after
+          become: true
+          changed_when: false
+        
+        - name: "SSL | Reload Nginx with new cert"
+          ansible.builtin.systemd:
+            name: nginx
+            state: reloaded
+          become: true
+        
+        - name: "SSL | Display renewal result"
+          ansible.builtin.debug:
+            msg:
+              - "SSL renewal completed"
+              - "Before: {{ ssl_before.stdout }}"
+              - "After: {{ ssl_after.stdout }}"
+      tags: [renew-ssl]
+    
+    # ============================================
+    # DOCKER CLEANUP
+    # ============================================
+    - name: "Maintenance | Cleanup unused Docker resources"
+      block:
+        - name: "Docker | Get disk usage before cleanup"
+          ansible.builtin.command: docker system df
+          become: true
+          become_user: ec2-user
+          register: docker_df_before
+          changed_when: false
+        
+        - name: "Docker | Prune images, containers, networks, build cache"
+          community.docker.docker_prune:
+            images: yes
+            images_filters:
+              until: "168h"  # 7 days
+            containers: yes
+            networks: yes
+            builder_cache: yes
+          become: true
+          become_user: ec2-user
+          register: prune_result
+        
+        - name: "Docker | Get disk usage after cleanup"
+          ansible.builtin.command: docker system df
+          become: true
+          become_user: ec2-user
+          register: docker_df_after
+          changed_when: false
+        
+        - name: "Docker | Display cleanup result"
+          ansible.builtin.debug:
+            msg:
+              - "Docker cleanup completed"
+              - ""
+              - "Before:"
+              - "{{ docker_df_before.stdout_lines }}"
+              - ""
+              - "After:"
+              - "{{ docker_df_after.stdout_lines }}"
+      tags: [cleanup-docker]
+    
+    # ============================================
+    # DATABASE BACKUP
+    # ============================================
+    - name: "Maintenance | Create RDS snapshot"
+      block:
+        - name: "Backup | Generate snapshot ID"
+          ansible.builtin.set_fact:
+            snapshot_id: "{{ project_name }}-{{ env_name }}-manual-{{ ansible_date_time.iso8601_basic_short }}"
+        
+        - name: "Backup | Create RDS snapshot"
+          ansible.builtin.shell: |
+            aws rds create-db-snapshot \
+              --db-instance-identifier {{ project_name }}-{{ env_name }} \
+              --db-snapshot-identifier {{ snapshot_id }} \
+              --region {{ aws_region }} \
+              --tags Key=CreatedBy,Value=ansible Key=Environment,Value={{ env_name }}
+          register: snapshot_create
+          changed_when: snapshot_create.rc == 0
+        
+        - name: "Backup | Wait for snapshot to be available"
+          ansible.builtin.shell: |
+            aws rds wait db-snapshot-available \
+              --db-snapshot-identifier {{ snapshot_id }} \
+              --region {{ aws_region }}
+          changed_when: false
+        
+        - name: "Backup | Get snapshot details"
+          ansible.builtin.shell: |
+            aws rds describe-db-snapshots \
+              --db-snapshot-identifier {{ snapshot_id }} \
+              --region {{ aws_region }} \
+              --query 'DBSnapshots[0].[DBSnapshotIdentifier,Status,SnapshotCreateTime,AllocatedStorage]' \
+              --output table
+          register: snapshot_info
+          changed_when: false
+        
+        - name: "Backup | Display result"
+          ansible.builtin.debug:
+            msg:
+              - "Snapshot created: {{ snapshot_id }}"
+              - "{{ snapshot_info.stdout_lines }}"
+      tags: [backup-db]
+    
+    # ============================================
+    # LIST BACKUPS
+    # ============================================
+    - name: "Maintenance | List existing snapshots"
+      block:
+        - name: "List | Get all snapshots"
+          ansible.builtin.shell: |
+            aws rds describe-db-snapshots \
+              --db-instance-identifier {{ project_name }}-{{ env_name }} \
+              --region {{ aws_region }} \
+              --query 'DBSnapshots[].[DBSnapshotIdentifier,SnapshotCreateTime,Status,AllocatedStorage]' \
+              --output table
+          register: snapshots_list
+          changed_when: false
+        
+        - name: "List | Display snapshots"
+          ansible.builtin.debug:
+            msg: "{{ snapshots_list.stdout_lines }}"
+      tags: [list-backups]
+    
+    # ============================================
+    # RESTART SERVICES
+    # ============================================
+    - name: "Maintenance | Restart Nginx"
+      block:
+        - name: "Nginx | Test configuration"
+          ansible.builtin.command: nginx -t
+          become: true
+          changed_when: false
+        
+        - name: "Nginx | Restart service"
+          ansible.builtin.systemd:
+            name: nginx
+            state: restarted
+          become: true
+        
+        - name: "Nginx | Verify is running"
+          ansible.builtin.systemd:
+            name: nginx
+          register: nginx_check
+          become: true
+        
+        - name: "Nginx | Display status"
+          ansible.builtin.debug:
+            msg: "Nginx: {{ nginx_check.status.ActiveState }}"
+      tags: [restart-nginx]
+    
+    - name: "Maintenance | Restart application"
+      block:
+        - name: "App | Restart all containers"
+          community.docker.docker_compose_v2:
+            project_src: "{{ app_directory }}"
+            state: present
+            recreate: always
+          become: true
+          become_user: ec2-user
+        
+        - name: "App | Wait for container healthy"
+          ansible.builtin.shell: |
+            docker inspect --format='{% raw %}{{.State.Health.Status}}{% endraw %}' {{ project_name }}-api 2>/dev/null || echo "unknown"
+          register: app_health
+          retries: 30
+          delay: 3
+          until: app_health.stdout == "healthy"
+          become: true
+          become_user: ec2-user
+          changed_when: false
+        
+        - name: "App | Display status"
+          ansible.builtin.debug:
+            msg: "Application restarted and healthy"
+      tags: [restart-app]
+    
+    # ============================================
+    # ROTATE LOGS
+    # ============================================
+    - name: "Maintenance | Force log rotation"
+      block:
+        - name: "Logs | Rotate Nginx logs"
+          ansible.builtin.command: logrotate -f /etc/logrotate.d/nginx
+          become: true
+          changed_when: false
+        
+        - name: "Logs | Display Nginx log sizes"
+          ansible.builtin.shell: |
+            ls -lh /var/log/nginx/ | head -20
+          register: nginx_logs
+          become: true
+          changed_when: false
+        
+        - name: "Logs | Display result"
+          ansible.builtin.debug:
+            msg:
+              - "Log rotation complete"
+              - "{{ nginx_logs.stdout_lines }}"
+      tags: [rotate-logs]
+    
+    # ============================================
+    # DISK CLEANUP
+    # ============================================
+    - name: "Maintenance | Free disk space"
+      block:
+        - name: "Cleanup | Get disk usage before"
+          ansible.builtin.shell: df -h /
+          register: disk_before
+          changed_when: false
+        
+        - name: "Cleanup | Clean dnf cache"
+          ansible.builtin.command: dnf clean all
+          become: true
+          changed_when: false
+        
+        - name: "Cleanup | Remove old journal logs"
+          ansible.builtin.command: journalctl --vacuum-time=7d
+          become: true
+          changed_when: false
+        
+        - name: "Cleanup | Remove temp files"
+          ansible.builtin.shell: |
+            find /tmp -type f -atime +7 -delete 2>/dev/null
+            find /var/tmp -type f -atime +14 -delete 2>/dev/null
+          become: true
+          changed_when: false
+          failed_when: false
+        
+        - name: "Cleanup | Get disk usage after"
+          ansible.builtin.shell: df -h /
+          register: disk_after
+          changed_when: false
+        
+        - name: "Cleanup | Display result"
+          ansible.builtin.debug:
+            msg:
+              - "Disk cleanup complete"
+              - ""
+              - "Before:"
+              - "{{ disk_before.stdout_lines }}"
+              - ""
+              - "After:"
+              - "{{ disk_after.stdout_lines }}"
+      tags: [disk-cleanup]
+  
+  post_tasks:
+    - name: "Maintenance | Display completion"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "MAINTENANCE COMPLETED"
+          - "================================"
+          - "Environment: {{ env_name }}"
+          - "Operations: {{ ansible_run_tags | join(', ') }}"
+          - "================================"
+      tags: [always]

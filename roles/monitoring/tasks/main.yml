@@ -1,0 +1,87 @@
+---
+# ============================================
+# MONITORING - CloudWatch Agent
+# ============================================
+
+- name: "Monitoring | Install CloudWatch agent"
+  ansible.builtin.dnf:
+    name: "{{ cloudwatch_agent_package }}"
+    state: present
+  become: true
+  when: cloudwatch_enabled
+  tags: [monitoring, install]
+
+- name: "Monitoring | Ensure CloudWatch agent directory exists"
+  ansible.builtin.file:
+    path: "{{ cloudwatch_config_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  become: true
+  when: cloudwatch_enabled
+  tags: [monitoring, config]
+
+- name: "Monitoring | Deploy CloudWatch agent config"
+  ansible.builtin.template:
+    src: cloudwatch-config.json.j2
+    dest: "{{ cloudwatch_config_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+    backup: yes
+  become: true
+  when: cloudwatch_enabled
+  register: cw_config_changed
+  tags: [monitoring, config]
+
+- name: "Monitoring | Verify config file exists"
+  ansible.builtin.stat:
+    path: "{{ cloudwatch_config_path }}"
+  register: cw_config_stat
+  become: true
+  when: cloudwatch_enabled
+  tags: [monitoring, verify]
+
+- name: "Monitoring | Start CloudWatch agent (initial start)"
+  ansible.builtin.command: |
+    /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+    -a fetch-config
+    -m ec2
+    -c file:{{ cloudwatch_config_path }}
+    -s
+  become: true
+  when: 
+    - cloudwatch_enabled
+    - cw_config_stat.stat.exists
+  changed_when: false
+  failed_when: false
+  register: cw_start_result
+  tags: [monitoring, service]
+
+- name: "Monitoring | Display agent start result"
+  ansible.builtin.debug:
+    msg: 
+      - "Agent start: {{ 'OK' if cw_start_result.rc == 0 else 'WARNING - check logs' }}"
+      - "Output: {{ cw_start_result.stdout_lines | default(['no output']) }}"
+  when: cloudwatch_enabled
+  tags: [monitoring, info]
+
+- name: "Monitoring | Get CloudWatch agent status"
+  ansible.builtin.command: |
+    /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+    -a status
+  register: cw_status
+  become: true
+  when: cloudwatch_enabled
+  changed_when: false
+  failed_when: false
+  tags: [monitoring, verify]
+
+- name: "Monitoring | Display CloudWatch status"
+  ansible.builtin.debug:
+    msg:
+      - "✓ CloudWatch enabled: {{ cloudwatch_enabled }}"
+      - "✓ Config: {{ cloudwatch_config_path }}"
+      - "Status: {{ cw_status.stdout | default('not running') }}"
+  tags: [monitoring, info]

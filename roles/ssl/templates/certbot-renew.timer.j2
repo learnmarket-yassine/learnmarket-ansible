@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Run Certbot renewal twice daily ({{ project_name }})
+Requires=certbot-renew.service
+
+[Timer]
+OnCalendar=*-*-* {{ certbot_renewal_hour }}:{{ certbot_renewal_minute }}:00
+RandomizedDelaySec={{ certbot_renewal_random_delay_sec }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

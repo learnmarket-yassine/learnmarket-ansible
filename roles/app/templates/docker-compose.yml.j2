@@ -1,0 +1,78 @@
+# {{ ansible_managed }}
+# LearnMarket Docker Compose - {{ env_name }}
+
+services:
+  # ============================================
+  # REDIS - Cache and queues
+  # ============================================
+  redis:
+    image: {{ app_redis_image }}
+    container_name: {{ app_redis_container_name }}
+    restart: unless-stopped
+    volumes:
+      - {{ app_redis_data_volume }}:/data
+    networks:
+      - {{ app_network_name }}
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: {{ docker_healthcheck_interval }}
+      timeout: {{ docker_healthcheck_timeout }}
+      retries: {{ docker_healthcheck_retries }}
+    logging:
+      driver: json-file
+      options:
+        max-size: "{{ docker_log_max_size }}"
+        max-file: "{{ docker_log_max_file }}"
+
+  # ============================================
+  # API - NestJS Backend
+  # ============================================
+  api:
+    image: {{ docker_image }}
+    container_name: {{ app_container_name }}
+    restart: unless-stopped
+    ports:
+      - "{{ app_port }}:{{ app_port }}"
+    env_file:
+      - .env
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - {{ app_network_name }}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:{{ app_port }}{{ app_health_endpoint }}"]
+      interval: {{ docker_healthcheck_interval }}
+      timeout: {{ docker_healthcheck_timeout }}
+      retries: {{ docker_healthcheck_retries }}
+      start_period: {{ docker_healthcheck_start_period }}
+{% if cloudwatch_enabled %}
+    logging:
+      driver: awslogs
+      options:
+        awslogs-group: "{{ cloudwatch_log_group_app }}"
+        awslogs-region: "{{ aws_region }}"
+        awslogs-stream: "api-main"
+        awslogs-create-group: "true"
+{% else %}
+    logging:
+      driver: json-file
+      options:
+        max-size: "{{ docker_log_max_size }}"
+        max-file: "{{ docker_log_max_file }}"
+{% endif %}
+    deploy:
+      resources:
+        limits:
+          memory: {{ app_memory_limit }}
+        reservations:
+          memory: {{ app_memory_reservation }}
+
+volumes:
+  {{ app_redis_data_volume }}:
+    name: {{ app_redis_data_volume }}
+
+networks:
+  {{ app_network_name }}:
+    name: {{ app_network_name }}
+    driver: bridge

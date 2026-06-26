@@ -1,0 +1,152 @@
+---
+# ============================================
+# ENVIRONMENT
+# ============================================
+env_name: prod
+env_type: production
+
+# ============================================
+# PROJECT METADATA
+# ============================================
+project_name: learnmarket
+project_version: "1.0.0"
+organization: learnmarket-yassine
+
+# ============================================
+# PATHS & DIRECTORIES
+# ============================================
+app_base_dir: /opt/{{ project_name }}
+app_directory: "{{ app_base_dir }}"
+app_logs_dir: /var/log/{{ project_name }}
+app_data_dir: /var/lib/{{ project_name }}
+backup_dir: /var/backups/{{ project_name }}
+
+# ============================================
+# VERSIONS (pinned for reproducibility)
+# ============================================
+nginx_version: "1.24"
+docker_version: "25"
+docker_compose_version: "v2.23.0"
+postgres_client_version: "16"
+nodejs_version: "20"
+
+# ============================================
+# NGINX DEFAULTS
+# ============================================
+nginx_user: nginx
+nginx_worker_processes: "auto"
+nginx_worker_connections: 1024
+nginx_keepalive_timeout: 65
+nginx_client_max_body_size: "10M"
+nginx_client_body_buffer_size: "128k"
+nginx_rate_limit_api: "10r/s"
+nginx_rate_limit_auth: "1r/s"
+nginx_rate_limit_burst_api: 20
+nginx_rate_limit_burst_auth: 3
+nginx_max_connections_per_ip: 10
+nginx_proxy_connect_timeout: "60s"
+nginx_proxy_send_timeout: "60s"
+nginx_proxy_read_timeout: "60s"
+
+# ============================================
+# DOCKER DEFAULTS
+# ============================================
+docker_compose_project_name: "{{ project_name }}"
+docker_log_driver: "awslogs"
+docker_log_max_size: "10m"
+docker_log_max_file: "3"
+docker_healthcheck_interval: "10s"
+docker_healthcheck_timeout: "5s"
+docker_healthcheck_retries: 5
+docker_healthcheck_start_period: "90s"
+
+# ============================================
+# SSL/HTTPS
+# ============================================
+ssl_provider: letsencrypt
+ssl_renewal_method: webroot
+ssl_webroot_path: /var/www/certbot
+ssl_renewal_hour: "0,12"
+ssl_protocols: "TLSv1.2 TLSv1.3"
+
+# ============================================
+# AWS
+# ============================================
+aws_region: eu-west-3
+aws_secret_db_password: "{{ project_name }}/{{ env_name }}/db-password"
+
+# AWS resources (de Terraform)
+ec2_public_ip: "13.36.57.85"
+rds_endpoint: "learnmarket-prod.cxyo2em00e62.eu-west-3.rds.amazonaws.com"
+rds_database_name: learnmarket
+rds_username: learnmarket_admin
+
+# ============================================
+# DOMAIN
+# ============================================
+domain: "api.{{ ec2_public_ip }}.nip.io"
+admin_email: yassinbenhajali5@gmail.com
+
+# ============================================
+# DOCKER IMAGE
+# ============================================
+docker_registry: docker.io
+docker_image_namespace: yassinebenhajali
+docker_image_name: learnmarket-backend
+docker_image_tag: main
+docker_image: "{{ docker_image_namespace }}/{{ docker_image_name }}:{{ docker_image_tag }}"
+
+# ============================================
+# CLOUDWATCH
+# ============================================
+cloudwatch_enabled: true
+cloudwatch_log_retention_days: 7
+cloudwatch_metrics_interval: 60
+cloudwatch_log_group_app: "/{{ project_name }}/{{ env_name }}/app"
+cloudwatch_log_group_nginx_access: "/{{ project_name }}/{{ env_name }}/nginx-access"
+cloudwatch_log_group_nginx_error: "/{{ project_name }}/{{ env_name }}/nginx-error"
+
+# ============================================
+# BACKUP
+# ============================================
+backup_enabled: true
+backup_retention_days: 7
+backup_schedule: "0 3 * * *"
+
+# ============================================
+# APPLICATION
+# ============================================
+app_port: 3000
+app_health_endpoint: "/api/v1/health"
+app_environment: "{{ env_name }}"
+app_memory_limit: "512m"
+app_memory_reservation: "256m"
+app_cpu_limit: "0.5"
+
+# ============================================
+# FEATURE FLAGS (dev only)
+# ============================================
+enable_debug_logs: true
+enable_swagger: true
+enable_rate_limiting: true
+# ============================================
+# JWT
+# ============================================
+JWT_ACCESS_SECRET: !vault |
+          $ANSIBLE_VAULT;1.1;AES256
+          63356636383632316136303139363863396638386265346465333730663930653765336364653333
+          3638383862393164303135613837373962393536343939350a623637323230393930626631356239
+          66333165616161633439373364336466633537313662653065646239333366636135383939353835
+          3937353731343638310a326661616335393238363831343230653331383263376432306635613036
+          62626262393762613736386131373330396563633630393035643232303939326364383131663064
+          38623539323762353131363765363032306237326564316366313438666333333862666462643139
+          31653537383733346430346133336635396235373966643135633962663131623137653330316366
+          38653466386538646534653162636663666134383132376334336234376462326332636138363130
+          36393935626464386664376435616135633365303830656332363662393238303862356261383039
+          36666262383131613534373563323237363336376662306563333330636133323238336335653533
+          373930363939616566323361653865366561
+
+# ============================================
+# CORS Origins
+# ============================================
+cors_origins: https://d37n46vumqlvzu.cloudfront.net

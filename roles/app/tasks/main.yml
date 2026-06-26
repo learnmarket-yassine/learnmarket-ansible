@@ -1,0 +1,317 @@
+---
+# ============================================
+# APPLICATION DEPLOYMENT - Senior-grade
+# ============================================
+# Handles: secrets, env generation, docker-compose,
+# migrations, healthcheck, and rollback
+
+# ============================================
+# PHASE 1: PREPARATION
+# ============================================
+- name: "App | Ensure app directory exists"
+  ansible.builtin.file:
+    path: "{{ app_directory }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: '0755'
+  become: true
+  tags: [app, prepare]
+
+- name: "App | Display deployment context"
+  ansible.builtin.debug:
+    msg:
+      - "================================"
+      - "Deploying {{ project_name }} - {{ env_name }}"
+      - "Image: {{ docker_image }}"
+      - "Domain: {{ domain }}"
+      - "Directory: {{ app_directory }}"
+      - "================================"
+  tags: [app, prepare]
+
+# ============================================
+# PHASE 2: FETCH SECRETS FROM AWS
+# ============================================
+- name: "App | Retrieve RDS password from Secrets Manager"
+  ansible.builtin.shell: |
+    aws secretsmanager get-secret-value \
+      --secret-id {{ aws_secret_db_password }} \
+      --region {{ aws_region }} \
+      --query SecretString \
+      --output text
+  register: db_password_raw
+  changed_when: false
+  no_log: true
+  tags: [app, secrets]
+
+- name: "App | URL-encode the database password"
+  ansible.builtin.shell: |
+    python3 -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "{{ db_password_raw.stdout }}"
+  register: db_password_encoded
+  changed_when: false
+  no_log: true
+  tags: [app, secrets]
+
+- name: "App | Verify RDS endpoint connectivity from EC2"
+  ansible.builtin.wait_for:
+    host: "{{ rds_endpoint }}"
+    port: 5432
+    timeout: 30
+    delay: 2
+  delegate_to: "{{ inventory_hostname }}"
+  tags: [app, secrets, verify]
+
+- name: "App | Display RDS connectivity status"
+  ansible.builtin.debug:
+    msg: "RDS {{ rds_endpoint }}:5432 reachable from {{ inventory_hostname }}"
+  tags: [app, secrets, verify]
+
+# ============================================
+# PHASE 3: SAVE CURRENT STATE (for rollback)
+# ============================================
+- name: "App | Save current image ID (for rollback)"
+  ansible.builtin.shell: |
+    if docker ps -q --filter "name={{ app_container_name }}" | grep -q .; then
+      docker inspect --format='{{ "{{" }}.Image{{ "}}" }}' {{ app_container_name }}
+    else
+      echo "no-previous-deployment"
+    fi
+  register: previous_image
+  become: true
+  become_user: "{{ app_user }}"
+  changed_when: false
+  failed_when: false
+  when: app_enable_rollback
+  tags: [app, rollback]
+
+- name: "App | Display previous image"
+  ansible.builtin.debug:
+    msg: "Previous image: {{ previous_image.stdout | default('none') }}"
+  when: app_enable_rollback
+  tags: [app, rollback]
+
+# ============================================
+# PHASE 4: DEPLOY CONFIG FILES
+# ============================================
+- name: "App | Deploy docker-compose.yml"
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ app_directory }}/docker-compose.yml"
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: '0644'
+    backup: yes
+  tags: [app, compose]
+
+- name: "App | Generate .env file from template"
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ app_directory }}/.env"
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: '0600'
+  no_log: true
+  tags: [app, env]
+
+# ============================================
+# PHASE 5: PULL NEW IMAGE
+# ============================================
+- name: "App | Pull Docker image"
+  community.docker.docker_image:
+    name: "{{ docker_image }}"
+    source: pull
+    force_source: yes
+  become: true
+  become_user: "{{ app_user }}"
+  register: pull_result
+  tags: [app, deploy]
+
+- name: "App | Display image info"
+  ansible.builtin.debug:
+    msg: "Pulled image: {{ pull_result.image.RepoDigests[0] | default(docker_image) }}"
+  when: pull_result.image is defined
+  tags: [app, deploy]
+
+# ============================================
+# PHASE 6: START SERVICES
+# ============================================
+- name: "App | Start Redis first"
+  community.docker.docker_compose_v2:
+    project_src: "{{ app_directory }}"
+    services:
+      - redis
+    state: present
+  become: true
+  become_user: "{{ app_user }}"
+  tags: [app, deploy]
+
+- name: "App | Wait for Redis to be healthy"
+  ansible.builtin.shell: |
+    docker inspect --format='{{ "{{" }}.State.Health.Status{{ "}}" }}' {{ app_redis_container_name }} 2>/dev/null || echo "unknown"
+  register: redis_health
+  retries: 30
+  delay: 2
+  until: redis_health.stdout == "healthy"
+  changed_when: false
+  become: true
+  become_user: "{{ app_user }}"
+  tags: [app, deploy]
+
+# ============================================
+# PHASE 7: RUN MIGRATIONS
+# ============================================
+- name: "App | Run database migrations"
+  ansible.builtin.shell: |
+    cd {{ app_directory }}
+    timeout {{ app_migration_timeout }} docker compose run --rm api npx prisma migrate deploy
+  register: migration_result
+  become: true
+  become_user: "{{ app_user }}"
+  when: app_run_migrations
+  changed_when: "'No pending migrations' not in migration_result.stdout"
+  tags: [app, migrate]
+
+- name: "App | Display migration result"
+  ansible.builtin.debug:
+    msg: "{{ migration_result.stdout_lines | default(['Migrations skipped']) }}"
+  when: app_run_migrations
+  tags: [app, migrate]
+
+# ============================================
+# PHASE 8: START API CONTAINER
+# ============================================
+- name: "App | Start API container"
+  community.docker.docker_compose_v2:
+    project_src: "{{ app_directory }}"
+    services:
+      - api
+    state: present
+    recreate: always
+  become: true
+  become_user: "{{ app_user }}"
+  tags: [app, deploy]
+
+# ============================================
+# PHASE 9: WAIT FOR APP TO BE READY
+# ============================================
+- name: "App | Wait for initial app startup ({{ app_deploy_healthcheck_initial_wait }}s)"
+  ansible.builtin.pause:
+    seconds: "{{ app_deploy_healthcheck_initial_wait }}"
+  tags: [app, healthcheck]
+
+- name: "App | Wait for container to be healthy"
+  ansible.builtin.shell: |
+    docker inspect --format='{{ "{{" }}.State.Health.Status{{ "}}" }}' {{ app_container_name }} 2>/dev/null || echo "unknown"
+  register: container_health
+  retries: "{{ app_deploy_healthcheck_retries }}"
+  delay: "{{ app_deploy_healthcheck_delay }}"
+  until: container_health.stdout == "healthy"
+  changed_when: false
+  become: true
+  become_user: "{{ app_user }}"
+  ignore_errors: true
+  tags: [app, healthcheck]
+
+- name: "App | Display healthcheck status"
+  ansible.builtin.debug:
+    msg: 
+      - "Container: {{ app_container_name }}"
+      - "Health: {{ container_health.stdout | default('unknown') }}"
+      - "Attempts: {{ container_health.attempts | default(0) }}"
+  tags: [app, healthcheck]
+
+# ============================================
+# PHASE 10: ROLLBACK IF FAILED
+# ============================================
+- name: "App | ROLLBACK if healthcheck failed"
+  block:
+    - name: "App | Show recent logs (for debug)"
+      ansible.builtin.command: |
+        docker compose -f {{ app_directory }}/docker-compose.yml logs --tail 50 api
+      register: failed_logs
+      become: true
+      become_user: "{{ app_user }}"
+      changed_when: false
+    
+    - name: "App | Display failure logs"
+      ansible.builtin.debug:
+        msg: "{{ failed_logs.stdout_lines }}"
+    
+    - name: "App | Tag previous image as rollback target"
+      ansible.builtin.shell: |
+        docker tag {{ previous_image.stdout }} {{ docker_image_namespace }}/{{ docker_image_name }}:rollback
+      become: true
+      become_user: "{{ app_user }}"
+      when: previous_image.stdout != "no-previous-deployment"
+    
+    - name: "App | Update docker-compose to use rollback image"
+      ansible.builtin.shell: |
+        sed -i 's|image: {{ docker_image }}|image: {{ docker_image_namespace }}/{{ docker_image_name }}:rollback|' \
+          {{ app_directory }}/docker-compose.yml
+      when: previous_image.stdout != "no-previous-deployment"
+    
+    - name: "App | Restart with rollback image"
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_directory }}"
+        services:
+          - api
+        state: present
+        recreate: always
+      become: true
+      become_user: "{{ app_user }}"
+      when: previous_image.stdout != "no-previous-deployment"
+    
+    - name: "App | FAIL deployment"
+      ansible.builtin.fail:
+        msg: |
+          Deployment failed - healthcheck did not pass
+          Container status: {{ container_health.stdout | default('unknown') }}
+          {% if previous_image.stdout != "no-previous-deployment" %}
+          ✓ Rollback applied to previous image
+          {% else %}
+          ✗ No previous deployment to rollback to
+          {% endif %}
+  when: 
+    - container_health.stdout != "healthy"            # ← Changé ici
+    - app_enable_rollback
+  tags: [app, rollback]
+
+# ============================================
+# PHASE 11: CLEANUP
+# ============================================
+- name: "App | Remove old unused Docker images"
+  community.docker.docker_prune:
+    images: yes
+    images_filters:
+      until: "72h"
+    builder_cache: yes
+  become: true
+  become_user: "{{ app_user }}"
+  failed_when: false
+  tags: [app, cleanup]
+
+# ============================================
+# PHASE 12: SUCCESS REPORT
+# ============================================
+- name: "App | Get deployment info"
+  ansible.builtin.shell: |
+    docker ps --format "table {{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}\t{{ '{{' }}.Ports{{ '}}' }}" --filter "name={{ project_name }}"
+  register: deployment_info
+  become: true
+  become_user: "{{ app_user }}"
+  changed_when: false
+  tags: [app, info]
+
+- name: "App | Display deployment success"
+  ansible.builtin.debug:
+    msg:
+      - "================================"
+      - "DEPLOYMENT SUCCESSFUL"
+      - "================================"
+      - "Image: {{ docker_image }}"
+      - "URL: https://{{ domain }}{{ app_health_endpoint }}"
+      - ""
+      - "Running containers:"
+      - "{{ deployment_info.stdout_lines }}"
+      - "================================"
+  tags: [app, info]

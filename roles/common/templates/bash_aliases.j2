@@ -1,0 +1,28 @@
+{% raw %}
+# Aliases LearnMarket
+# Managed by Ansible
+
+# Liste
+alias ll='ls -la'
+alias la='ls -A'
+alias l='ls -CF'
+
+# Docker
+alias dps='docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"'
+alias dpsa='docker ps -a'
+alias dlog='docker logs -f --tail 100'
+alias dcomp='docker compose'
+alias dexec='docker exec -it'
+alias dprune='docker system prune -f'
+
+# Application LearnMarket
+alias lm-logs='docker compose logs -f api'
+alias lm-redis='docker exec -it learnmarket-redis redis-cli'
+alias lm-restart='docker compose restart api'
+alias lm-status='docker compose ps'
+
+# Système
+alias nginx-test='sudo nginx -t'
+alias nginx-reload='sudo systemctl reload nginx'
+alias nginx-status='sudo systemctl status nginx'
+{% endraw %}

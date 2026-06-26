@@ -1,0 +1,134 @@
+---
+# ============================================
+# LearnMarket - Complete Deployment Playbook
+# ============================================
+
+- name: "LearnMarket | Full deployment"
+  hosts: webservers
+  gather_facts: true
+  become: false
+  serial: 1
+  any_errors_fatal: true
+  
+  vars_files:
+    - ../vars/secrets.yml
+  
+  pre_tasks:
+    - name: "Pre-flight | Verify connectivity"
+      ansible.builtin.ping:
+      tags: [always]
+    # ============================================
+    # PROTECTION PRODUCTION
+    # ============================================
+    - name: "Pre-flight | Production deployment confirmation"
+      ansible.builtin.pause:
+        prompt: |
+          WARNING: You are about to deploy to PRODUCTION
+          Environment: {{ env_name }}
+          Host: {{ inventory_hostname }} ({{ ansible_host }})
+          Domain: {{ domain }}
+          Image: {{ docker_image }}
+          
+          Type 'yes' to continue, anything else to abort
+      register: prod_confirm
+      when: env_name == "production"
+      tags: [always]
+  
+    - name: "Pre-flight | Abort if not confirmed"
+      ansible.builtin.fail:
+        msg: "Deployment cancelled by user"
+      when:
+        - env_name == "production"
+        - prod_confirm.user_input | default('') != "yes"
+      tags: [always]
+  
+    - name: "Pre-flight | Display deployment context"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "Environment: {{ env_name }}"
+          - "Host: {{ inventory_hostname }}"
+          - "================================"
+      tags: [always]
+
+    - name: "Pre-flight | Check disk space"
+      ansible.builtin.shell: df -h / | awk 'NR==2 {print $4}' | sed 's/G//'
+      register: disk_space
+      changed_when: false
+      tags: [always]
+    
+    - name: "Pre-flight | Fail if disk space < 5GB"
+      ansible.builtin.fail:
+        msg: "Not enough disk space ({{ disk_space.stdout }}G)"
+      when: (disk_space.stdout | float) < 5
+      tags: [always]
+  
+  tasks:
+    # PHASE 1: System base
+    - name: "Phase 1 | System common"
+      ansible.builtin.import_role:
+        name: common
+      tags: [phase1, common]
+    
+    - name: "Phase 1 | Security hardening"
+      ansible.builtin.import_role:
+        name: security
+      tags: [phase1, security]
+    
+    - name: "Phase 1 | Docker engine"
+      ansible.builtin.import_role:
+        name: docker
+      tags: [phase1, docker]
+    
+    # PHASE 2: Web & SSL
+    - name: "Phase 2 | Nginx (initial HTTP)"
+      ansible.builtin.import_role:
+        name: nginx
+      tags: [phase2, nginx, nginx-initial]
+    
+    - name: "Phase 2 | Flush handlers (apply Nginx config)"
+      ansible.builtin.meta: flush_handlers
+      tags: [phase2]
+    
+    - name: "Phase 2 | SSL certificates"
+      ansible.builtin.import_role:
+        name: ssl
+      tags: [phase2, ssl]
+    
+    - name: "Phase 2 | Nginx (HTTPS final)"
+      ansible.builtin.import_role:
+        name: nginx
+      tags: [phase2, nginx, nginx-final]
+    
+    - name: "Phase 2 | Flush handlers (apply HTTPS)"
+      ansible.builtin.meta: flush_handlers
+      tags: [phase2]
+    
+    # PHASE 3: Application
+    - name: "Phase 3 | Monitoring (CloudWatch)"
+      ansible.builtin.import_role:
+        name: monitoring
+      tags: [phase3, monitoring]
+    
+    - name: "Phase 3 | Application deployment"
+      ansible.builtin.import_role:
+        name: app
+      tags: [phase3, app]
+    
+    - name: "Phase 3 | End-to-end healthcheck"
+      ansible.builtin.import_role:
+        name: healthcheck
+      tags: [phase3, healthcheck]
+  
+  post_tasks:
+    - name: "Final | Display deployment summary"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "DEPLOYMENT COMPLETE"
+          - "================================"
+          - "Environment: {{ env_name }}"
+          - "Domain: https://{{ domain }}"
+          - "Health: {{ healthcheck_url_external }}"
+          - "================================"
+      tags: [always]

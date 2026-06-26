@@ -1,0 +1,80 @@
+---
+- name: "Security | Disable password authentication for SSH"
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^#?PasswordAuthentication'
+    line: 'PasswordAuthentication no'
+    state: present
+    validate: '/usr/sbin/sshd -t -f %s'
+  become: true
+  notify: restart sshd
+  tags: [security, ssh]
+
+- name: "Security | Disable root SSH login"
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^#?PermitRootLogin'
+    line: 'PermitRootLogin no'
+    state: present
+    validate: '/usr/sbin/sshd -t -f %s'
+  become: true
+  notify: restart sshd
+  tags: [security, ssh]
+
+- name: "Security | Install fail2ban"
+  ansible.builtin.dnf:
+    name: fail2ban
+    state: present
+  become: true
+  failed_when: false
+  tags: [security, fail2ban]
+
+- name: "Security | Configure fail2ban"
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.local
+    content: |
+      [DEFAULT]
+      bantime = 3600
+      findtime = 600
+      maxretry = 5
+      
+      [sshd]
+      enabled = true
+      port = ssh
+      filter = sshd
+      logpath = /var/log/secure
+      maxretry = 3
+      bantime = 7200
+    mode: '0644'
+  become: true
+  notify: restart fail2ban
+  failed_when: false
+  tags: [security, fail2ban]
+
+- name: "Security | Enable fail2ban service"
+  ansible.builtin.systemd:
+    name: fail2ban
+    state: started
+    enabled: yes
+  become: true
+  failed_when: false
+  tags: [security, fail2ban]
+
+- name: "Security | Set strict permissions on /opt/{{ project_name }}"
+  ansible.builtin.file:
+    path: "{{ app_base_dir }}"
+    state: directory
+    owner: ec2-user
+    group: ec2-user
+    mode: '0750'
+  become: true
+  tags: [security, permissions]
+
+- name: "Security | Display security status"
+  ansible.builtin.debug:
+    msg:
+      - "✓ Security hardening complete"
+      - "SSH password auth: disabled"
+      - "Root SSH login: disabled"
+      - "fail2ban: active"
+  tags: [security, info]

@@ -1,0 +1,24 @@
+---
+# ============================================
+# MONITORING ROLE DEFAULTS
+# ============================================
+
+cloudwatch_agent_package: amazon-cloudwatch-agent
+cloudwatch_config_path: /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# Logs to collect
+cloudwatch_log_files:
+  - file_path: /var/log/nginx/{{ project_name }}-access.log
+    log_group_name: "{{ cloudwatch_log_group_nginx_access }}"
+    retention_days: "{{ cloudwatch_log_retention_days }}"
+  
+  - file_path: /var/log/nginx/{{ project_name }}-error.log
+    log_group_name: "{{ cloudwatch_log_group_nginx_error }}"
+    retention_days: "{{ cloudwatch_log_retention_days }}"
+  
+  - file_path: /var/log/letsencrypt/letsencrypt.log
+    log_group_name: "/{{ project_name }}/{{ env_name }}/letsencrypt"
+    retention_days: "{{ cloudwatch_log_retention_days }}"
+
+# Metrics
+cloudwatch_metrics_enabled: true

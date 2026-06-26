@@ -1,0 +1,149 @@
+---
+# ============================================
+# DEPLOY PLAYBOOK
+# ============================================
+# Daily deployment: pull new image + migrations + healthcheck
+# Does NOT touch system roles (common, docker, nginx, ssl)
+# 
+# Usage:
+#   ansible-playbook -i inventory/dev playbooks/deploy.yml
+#   ansible-playbook -i inventory/production playbooks/deploy.yml
+#   ansible-playbook -i inventory/dev playbooks/deploy.yml -e "docker_image_tag=v1.2.3"
+
+- name: "Deploy | Application update"
+  hosts: webservers
+  gather_facts: true
+  become: false
+  serial: 1
+  any_errors_fatal: true
+  
+  vars_files:
+    - ../vars/secrets.yml
+  
+  pre_tasks:
+    - name: "Pre-flight | Verify connectivity"
+      ansible.builtin.ping:
+      tags: [always]
+    
+    # ============================================
+    # PROTECTION PRODUCTION
+    # ============================================
+    - name: "Pre-flight | Production deployment confirmation"
+      ansible.builtin.pause:
+        prompt: |
+          
+          WARNING: You are about to deploy to PRODUCTION
+          
+          Environment: {{ env_name }}
+          Host: {{ inventory_hostname }} ({{ ansible_host }})
+          Domain: {{ domain }}
+          New image: {{ docker_image }}
+          
+          Type 'yes' to continue, anything else to abort
+      register: prod_confirm
+      when: env_name == "production"
+      tags: [always]
+    
+    - name: "Pre-flight | Abort if not confirmed"
+      ansible.builtin.fail:
+        msg: "Deployment cancelled by user"
+      when:
+        - env_name == "production"
+        - prod_confirm.user_input | default('') != "yes"
+      tags: [always]
+    
+    - name: "Pre-flight | Display context"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "DEPLOY - {{ env_name | upper }}"
+          - "================================"
+          - "Image: {{ docker_image }}"
+          - "Target: {{ inventory_hostname }} ({{ ansible_host }})"
+          - "Domain: {{ domain }}"
+          - "================================"
+      tags: [always]
+    
+    # ============================================
+    # PRE-REQUIS CHECK
+    # ============================================
+    - name: "Pre-flight | Verify Nginx is running"
+      ansible.builtin.systemd:
+        name: nginx
+      register: nginx_status
+      become: true
+      tags: [always]
+    
+    - name: "Pre-flight | Fail if Nginx not running"
+      ansible.builtin.fail:
+        msg: "Nginx is not running. Run site.yml first to bootstrap the server."
+      when: nginx_status.status.ActiveState != "active"
+      tags: [always]
+    
+    - name: "Pre-flight | Verify Docker is running"
+      ansible.builtin.systemd:
+        name: docker
+      register: docker_status
+      become: true
+      tags: [always]
+    
+    - name: "Pre-flight | Fail if Docker not running"
+      ansible.builtin.fail:
+        msg: "Docker is not running. Run site.yml first to bootstrap the server."
+      when: docker_status.status.ActiveState != "active"
+      tags: [always]
+    
+    - name: "Pre-flight | Verify app directory exists"
+      ansible.builtin.stat:
+        path: "{{ app_directory }}/docker-compose.yml"
+      register: compose_check
+      become: true
+      tags: [always]
+    
+    - name: "Pre-flight | Fail if app not bootstrapped"
+      ansible.builtin.fail:
+        msg: "App directory not initialized. Run site.yml first."
+      when: not compose_check.stat.exists
+      tags: [always]
+  
+  tasks:
+    # ============================================
+    # DEPLOY APPLICATION
+    # ============================================
+    - name: "Deploy | Run app role"
+      ansible.builtin.import_role:
+        name: app
+      tags: [app, deploy]
+    
+    # ============================================
+    # VALIDATE DEPLOYMENT
+    # ============================================
+    - name: "Deploy | Run healthcheck"
+      ansible.builtin.import_role:
+        name: healthcheck
+      tags: [healthcheck, verify]
+  
+  post_tasks:
+    - name: "Deploy | Get final container status"
+      ansible.builtin.shell: |
+        docker ps --format "{% raw %}{{.Names}} - {{.Status}}{% endraw %}" --filter "name={{ project_name }}"
+      register: containers_status
+      become: true
+      become_user: ec2-user
+      changed_when: false
+      tags: [always]
+    
+    - name: "Deploy | Display success summary"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "DEPLOYMENT SUCCESSFUL"
+          - "================================"
+          - "Environment: {{ env_name }}"
+          - "Image: {{ docker_image }}"
+          - "URL: https://{{ domain }}{{ app_health_endpoint }}"
+          - ""
+          - "Containers:"
+          - "{{ containers_status.stdout_lines }}"
+          - "================================"
+      tags: [always]

@@ -1,0 +1,248 @@
+---
+# ============================================
+# SSL/TLS - Senior-grade Certbot setup
+# ============================================
+# Uses webroot method for zero-downtime renewal
+# Auto-converts existing nginx-mode certs to webroot
+
+# ============================================
+# INSTALL DEPENDENCIES
+# ============================================
+- name: "SSL | Install Python dependencies"
+  ansible.builtin.dnf:
+    name:
+      - python3
+      - python3-pip
+      - augeas-libs
+    state: present
+  become: true
+  tags: [ssl, install]
+
+# ============================================
+# CERTBOT VENV INSTALL
+# ============================================
+- name: "SSL | Create Certbot virtualenv"
+  ansible.builtin.command: python3 -m venv {{ certbot_venv_path }}
+  args:
+    creates: "{{ certbot_venv_path }}/bin/python"
+  become: true
+  tags: [ssl, install]
+
+- name: "SSL | Upgrade pip in Certbot venv"
+  ansible.builtin.command: "{{ certbot_venv_path }}/bin/pip install --upgrade pip setuptools wheel"
+  become: true
+  changed_when: false
+  tags: [ssl, install]
+
+- name: "SSL | Install Certbot in venv"
+  ansible.builtin.command: "{{ certbot_venv_path }}/bin/pip install certbot"
+  args:
+    creates: "{{ certbot_venv_path }}/bin/certbot"
+  become: true
+  tags: [ssl, install]
+
+- name: "SSL | Create Certbot symlink"
+  ansible.builtin.file:
+    src: "{{ certbot_venv_path }}/bin/certbot"
+    dest: "{{ certbot_binary_path }}"
+    state: link
+    force: yes
+  become: true
+  tags: [ssl, install]
+
+# ============================================
+# CHECK CERTIFICATE STATE
+# ============================================
+- name: "SSL | Check if certificate exists"
+  ansible.builtin.stat:
+    path: "{{ certbot_fullchain }}"
+  register: cert_check
+  become: true
+  tags: [ssl, certificate]
+
+- name: "SSL | Display certificate status"
+  ansible.builtin.debug:
+    msg: "Certificate: {{ 'EXISTS' if cert_check.stat.exists else 'MISSING - will obtain' }}"
+  tags: [ssl, certificate]
+
+# ============================================
+# VERIFY WEBROOT IS SERVED BY NGINX
+# ============================================
+- name: "SSL | Create test file in webroot"
+  ansible.builtin.copy:
+    content: "ansible-validation-{{ ansible_date_time.epoch }}"
+    dest: "{{ certbot_webroot_path }}/.well-known/acme-challenge/ansible-test"
+    owner: nginx
+    group: nginx
+    mode: '0644'
+  become: true
+  when: not cert_check.stat.exists
+  tags: [ssl, certificate]
+
+- name: "SSL | Verify webroot is accessible via HTTP"
+  ansible.builtin.uri:
+    url: "http://{{ domain }}/.well-known/acme-challenge/ansible-test"
+    method: GET
+    status_code: 200
+    return_content: yes
+  register: webroot_test
+  retries: 3
+  delay: 5
+  when: not cert_check.stat.exists
+  tags: [ssl, certificate]
+
+- name: "SSL | Remove test file"
+  ansible.builtin.file:
+    path: "{{ certbot_webroot_path }}/.well-known/acme-challenge/ansible-test"
+    state: absent
+  become: true
+  when: not cert_check.stat.exists
+  tags: [ssl, certificate]
+
+- name: "SSL | Fail if webroot not accessible"
+  ansible.builtin.fail:
+    msg: |
+      Webroot is not accessible from internet.
+      This means Let's Encrypt cannot validate your domain.
+      Check:
+      1. Domain {{ domain }} points to {{ ec2_public_ip }}
+      2. Port 80 is open in Security Group
+      3. Nginx serves /.well-known/acme-challenge/ from {{ certbot_webroot_path }}
+  when: 
+    - not cert_check.stat.exists
+    - webroot_test.status is defined
+    - webroot_test.status != 200
+  tags: [ssl, certificate]
+
+# ============================================
+# OBTAIN CERTIFICATE
+# ============================================
+- name: "SSL | Obtain certificate via webroot"
+  ansible.builtin.command: >
+    certbot certonly
+    --webroot
+    --webroot-path {{ certbot_webroot_path }}
+    -d {{ domain }}
+    --non-interactive
+    --agree-tos
+    --email {{ admin_email }}
+    --keep-until-expiring
+    --rsa-key-size 4096
+  become: true
+  when: not cert_check.stat.exists
+  register: certbot_result
+  tags: [ssl, certificate]
+
+- name: "SSL | Display certificate obtain result"
+  ansible.builtin.debug:
+    msg: "{{ certbot_result.stdout_lines }}"
+  when: certbot_result is defined and certbot_result.stdout_lines is defined
+  tags: [ssl, certificate]
+
+# ============================================
+# CONVERT NGINX-MODE TO WEBROOT (idempotent)
+# ============================================
+- name: "SSL | Check current renewal authenticator"
+  ansible.builtin.shell: |
+    if [ -f "{{ certbot_renewal_conf }}" ]; then
+      grep -E "^authenticator = " "{{ certbot_renewal_conf }}" | awk -F'= ' '{print $2}'
+    else
+      echo "missing"
+    fi
+  register: current_auth
+  become: true
+  changed_when: false
+  failed_when: false
+  tags: [ssl, renewal]
+
+- name: "SSL | Display current authenticator"
+  ansible.builtin.debug:
+    msg: "Current authenticator: {{ current_auth.stdout }}"
+  tags: [ssl, renewal]
+
+- name: "SSL | Convert renewal config to webroot mode"
+  block:
+    - name: "SSL | Set authenticator to webroot"
+      ansible.builtin.lineinfile:
+        path: "{{ certbot_renewal_conf }}"
+        regexp: '^authenticator = '
+        line: 'authenticator = webroot'
+      become: true
+
+    - name: "SSL | Add webroot_path"
+      ansible.builtin.lineinfile:
+        path: "{{ certbot_renewal_conf }}"
+        regexp: '^webroot_path = '
+        line: "webroot_path = {{ certbot_webroot_path }},"
+        insertafter: '^authenticator = webroot'
+      become: true
+
+    - name: "SSL | Remove installer line"
+      ansible.builtin.lineinfile:
+        path: "{{ certbot_renewal_conf }}"
+        regexp: '^installer = '
+        state: absent
+      become: true
+
+    - name: "SSL | Add webroot_map section"
+      ansible.builtin.blockinfile:
+        path: "{{ certbot_renewal_conf }}"
+        marker: "# {mark} ANSIBLE MANAGED webroot map"
+        block: |
+          [[webroot_map]]
+          {{ domain }} = {{ certbot_webroot_path }}
+      become: true
+  when: 
+    - current_auth.stdout is defined
+    - "'nginx' in current_auth.stdout"
+  tags: [ssl, renewal]
+
+# ============================================
+# AUTO-RENEWAL VIA SYSTEMD TIMER
+# ============================================
+- name: "SSL | Deploy certbot renewal service"
+  ansible.builtin.template:
+    src: certbot-renew.service.j2
+    dest: /etc/systemd/system/certbot-renew.service
+    mode: '0644'
+  become: true
+  tags: [ssl, renewal]
+
+- name: "SSL | Deploy certbot renewal timer"
+  ansible.builtin.template:
+    src: certbot-renew.timer.j2
+    dest: /etc/systemd/system/certbot-renew.timer
+    mode: '0644'
+  become: true
+  tags: [ssl, renewal]
+
+- name: "SSL | Enable and start renewal timer"
+  ansible.builtin.systemd:
+    name: certbot-renew.timer
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  become: true
+  tags: [ssl, renewal]
+
+# ============================================
+# VERIFY CERTIFICATE (post-install)
+# ============================================
+- name: "SSL | Get certificate expiry date"
+  ansible.builtin.command: >
+    openssl x509 -in {{ certbot_fullchain }} -noout -enddate
+  register: cert_expiry
+  become: true
+  changed_when: false
+  failed_when: false
+  tags: [ssl, info]
+
+- name: "SSL | Display certificate info"
+  ansible.builtin.debug:
+    msg:
+      - "✓ Certificate installed: {{ domain }}"
+      - "✓ Cert path: {{ certbot_fullchain }}"
+      - "✓ {{ cert_expiry.stdout | default('Could not read expiry') }}"
+      - "✓ Auto-renewal: webroot via systemd timer"
+      - "✓ Renewal schedule: {{ certbot_renewal_hour }}h every day"
+  tags: [ssl, info]

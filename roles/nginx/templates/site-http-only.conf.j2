@@ -1,0 +1,41 @@
+# {{ ansible_managed }}
+# HTTP-only config (before SSL certificate is obtained)
+# This config serves Let's Encrypt challenges and a status page
+
+server {
+    listen 80 default_server;
+    server_name {{ domain }};
+    
+    access_log {{ nginx_log_dir }}/{{ project_name }}-access.log main;
+    error_log {{ nginx_log_dir }}/{{ project_name }}-error.log warn;
+    
+    # ============================================
+    # Let's Encrypt validation (CRITICAL)
+    # ============================================
+    location ^~ /.well-known/acme-challenge/ {
+        allow all;
+        root {{ nginx_acme_webroot }};
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+    
+    # Refuser tous les autres fichiers cachés (sauf .well-known)
+    location ~ /\.(?!well-known) {
+        deny all;
+        return 404;
+    }
+    
+    # ============================================
+    # Status page
+    # ============================================
+    location = / {
+        add_header Content-Type text/plain;
+        return 200 "{{ project_name }} - {{ env_name }} - Nginx running, awaiting SSL setup\n";
+    }
+    
+    # Tout autre path
+    location / {
+        add_header Content-Type text/plain;
+        return 503 "Service temporarily unavailable - SSL setup in progress\n";
+    }
+}

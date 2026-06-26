@@ -1,0 +1,10 @@
+---
+# ============================================
+# HEALTHCHECK ROLE DEFAULTS
+# ============================================
+
+healthcheck_url_internal: "http://localhost:{{ app_port }}{{ app_health_endpoint }}"
+healthcheck_url_external: "https://{{ domain }}{{ app_health_endpoint }}"
+healthcheck_retries: 10
+healthcheck_delay: 5
+healthcheck_timeout: 30

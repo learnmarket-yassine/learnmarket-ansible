@@ -1,0 +1,195 @@
+---
+# ============================================
+# NGINX - Senior-grade installation & config
+# ============================================
+# This role handles both HTTP-only (pre-SSL) and HTTPS configs
+# automatically based on certificate presence.
+
+- name: "Nginx | Install Nginx"
+  ansible.builtin.dnf:
+    name: nginx
+    state: present
+  become: true
+  tags: [nginx, install]
+
+- name: "Nginx | Ensure log directory exists"
+  ansible.builtin.file:
+    path: "{{ nginx_log_dir }}"
+    state: directory
+    owner: nginx
+    group: nginx
+    mode: '0755'
+  become: true
+  tags: [nginx, install]
+
+# ============================================
+# WEBROOT for Let's Encrypt (créé en premier)
+# ============================================
+- name: "Nginx | Create Let's Encrypt webroot structure"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: nginx
+    group: nginx
+    mode: '0755'
+  loop:
+    - "{{ nginx_acme_webroot }}"
+    - "{{ nginx_acme_webroot }}/.well-known"
+    - "{{ nginx_acme_webroot }}/.well-known/acme-challenge"
+  become: true
+  tags: [nginx, ssl, webroot]
+
+# ============================================
+# MAIN NGINX CONFIG
+# ============================================
+- name: "Nginx | Remove default config file"
+  ansible.builtin.file:
+    path: "{{ nginx_sites_dir }}/default.conf"
+    state: absent
+  become: true
+  tags: [nginx, config]
+
+- name: "Nginx | Deploy main nginx.conf"
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: "{{ nginx_config_path }}"
+    backup: yes
+    validate: 'nginx -t -c %s'
+  become: true
+  tags: [nginx, config]
+  notify: restart nginx
+
+# ============================================
+# CHECK SSL CERTIFICATES
+# ============================================
+- name: "Nginx | Check if SSL certificates exist"
+  ansible.builtin.stat:
+    path: "{{ nginx_ssl_cert_path }}"
+  register: ssl_cert_check
+  become: true
+  tags: [nginx, ssl]
+
+- name: "Nginx | Display SSL status"
+  ansible.builtin.debug:
+    msg: "SSL certificates: {{ 'PRESENT' if ssl_cert_check.stat.exists else 'MISSING - will deploy HTTP-only' }}"
+  tags: [nginx, ssl]
+
+# ============================================
+# DEPLOY SITE CONFIG (HTTP-only OR HTTPS)
+# ============================================
+- name: "Nginx | Deploy HTTP-only config (no SSL yet)"
+  ansible.builtin.template:
+    src: site-http-only.conf.j2
+    dest: "{{ nginx_sites_dir }}/learnmarket.conf"
+    backup: yes
+  become: true
+  when: not ssl_cert_check.stat.exists
+  notify: restart nginx
+  tags: [nginx, config]
+
+- name: "Nginx | Deploy HTTPS config (SSL ready)"
+  ansible.builtin.template:
+    src: site-https.conf.j2
+    dest: "{{ nginx_sites_dir }}/learnmarket.conf"
+    backup: yes
+  become: true
+  when: ssl_cert_check.stat.exists
+  notify: restart nginx
+  tags: [nginx, config]
+
+# ============================================
+# VALIDATE CONFIG
+# ============================================
+- name: "Nginx | Test configuration"
+  ansible.builtin.command: nginx -t
+  become: true
+  changed_when: false
+  tags: [nginx, validate]
+
+# ============================================
+# ENSURE NGINX IS RUNNING (with PID file cleanup)
+# ============================================
+- name: "Nginx | Clean stale PID file if exists"
+  ansible.builtin.shell: |
+    if [ -f "{{ nginx_pid_file }}" ] && [ ! -s "{{ nginx_pid_file }}" ]; then
+      rm -f "{{ nginx_pid_file }}"
+      echo "removed_stale_pid"
+    else
+      echo "pid_ok"
+    fi
+  register: pid_cleanup
+  become: true
+  changed_when: pid_cleanup.stdout == "removed_stale_pid"
+  tags: [nginx, service]
+
+- name: "Nginx | Ensure Nginx is enabled and started"
+  ansible.builtin.systemd:
+    name: nginx
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  become: true
+  tags: [nginx, service]
+
+# ============================================
+# FORCE FLUSH HANDLERS (crucial pour la suite)
+# ============================================
+- name: "Nginx | Flush handlers to apply config now"
+  ansible.builtin.meta: flush_handlers
+  tags: [nginx, service]
+
+# ============================================
+# VERIFICATION (post-startup)
+# ============================================
+- name: "Nginx | Verify Nginx is listening on port 80"
+  ansible.builtin.wait_for:
+    port: 80
+    host: 127.0.0.1
+    timeout: 30
+    delay: 2
+  tags: [nginx, verify]
+
+- name: "Nginx | Verify Nginx is listening on port 443 (HTTPS mode only)"
+  ansible.builtin.wait_for:
+    port: 443
+    host: 127.0.0.1
+    timeout: 30
+    delay: 2
+  when: ssl_cert_check.stat.exists
+  tags: [nginx, verify]
+
+- name: "Nginx | Test that webroot is properly served"
+  ansible.builtin.shell: |
+    TEST_FILE="ansible-test-{{ ansible_date_time.epoch }}"
+    echo "test-content" > {{ nginx_acme_webroot }}/.well-known/acme-challenge/$TEST_FILE
+    chmod 644 {{ nginx_acme_webroot }}/.well-known/acme-challenge/$TEST_FILE
+    chown nginx:nginx {{ nginx_acme_webroot }}/.well-known/acme-challenge/$TEST_FILE
+    
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1/.well-known/acme-challenge/$TEST_FILE" || echo "000")
+    
+    rm -f {{ nginx_acme_webroot }}/.well-known/acme-challenge/$TEST_FILE
+    
+    echo $HTTP_CODE
+  register: webroot_check
+  become: true
+  changed_when: false
+  tags: [nginx, verify]
+
+- name: "Nginx | Fail if webroot not serving correctly"
+  ansible.builtin.fail:
+    msg: |
+      Webroot test failed (HTTP {{ webroot_check.stdout }}).
+      Let's Encrypt won't be able to validate the domain.
+      Check that Nginx serves /.well-known/acme-challenge/ from {{ nginx_acme_webroot }}
+  when: webroot_check.stdout != "200"
+  tags: [nginx, verify]
+
+- name: "Nginx | Display Nginx status"
+  ansible.builtin.debug:
+    msg:
+      - "✓ Nginx installed and running"
+      - "✓ Listening on: port 80{{ ' and 443' if ssl_cert_check.stat.exists else ' only' }}"
+      - "✓ Config mode: {{ 'HTTPS' if ssl_cert_check.stat.exists else 'HTTP-only' }}"
+      - "✓ Webroot test: {{ webroot_check.stdout }}"
+      - "{{ '⚠ Backend not deployed yet - 502 is expected on /' if not ssl_cert_check.stat.exists else 'ℹ HTTPS mode active' }}"
+  tags: [nginx, info]

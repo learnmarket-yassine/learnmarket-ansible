@@ -1,0 +1,34 @@
+---
+# ============================================
+# APP ROLE DEFAULTS
+# ============================================
+
+# Application user/group
+app_user: ec2-user
+app_group: ec2-user
+
+# Container names
+app_container_name: "{{ project_name }}-api"
+app_redis_container_name: "{{ project_name }}-redis"
+app_network_name: "{{ project_name }}-network"
+
+# Healthcheck (déploiement)
+app_deploy_healthcheck_retries: 60        # 60 × 3s = 3 min max
+app_deploy_healthcheck_delay: 3
+app_deploy_healthcheck_initial_wait: 30   # Attendre 30s avant 1ère vérif
+
+# Migration
+app_run_migrations: true
+app_migration_timeout: 120
+
+# Rollback
+app_enable_rollback: true
+app_keep_previous_image: true
+
+# Redis
+app_redis_image: redis:7-alpine
+app_redis_data_volume: redis_data
+
+# Resource limits (cohérent avec inventory)
+app_memory_limit: "{{ app_memory_limit | default('512m') }}"
+app_memory_reservation: "{{ app_memory_reservation | default('256m') }}"

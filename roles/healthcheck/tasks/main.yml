@@ -1,0 +1,123 @@
+---
+# ============================================
+# HEALTHCHECK - End-to-end validation
+# ============================================
+# Verifies the entire stack from external to internal
+
+# ============================================
+# LEVEL 1: Container health
+# ============================================
+- name: "Healthcheck | Verify API container is healthy"
+  ansible.builtin.shell: |
+    docker inspect --format='{{ "{{" }}.State.Health.Status{{ "}}" }}' {{ app_container_name }}
+  register: container_health
+  become: true
+  become_user: "{{ app_user }}"
+  changed_when: false
+  tags: [healthcheck]
+
+- name: "Healthcheck | Fail if container not healthy"
+  ansible.builtin.fail:
+    msg: "Container is {{ container_health.stdout }}, expected 'healthy'"
+  when: container_health.stdout != "healthy"
+  tags: [healthcheck]
+
+# ============================================
+# LEVEL 2: Internal health endpoint
+# ============================================
+- name: "Healthcheck | Test internal health endpoint"
+  ansible.builtin.uri:
+    url: "{{ healthcheck_url_internal }}"
+    method: GET
+    status_code: 200
+    return_content: yes
+    timeout: "{{ healthcheck_timeout }}"
+  register: internal_health
+  retries: "{{ healthcheck_retries }}"
+  delay: "{{ healthcheck_delay }}"
+  until: internal_health.status == 200
+  tags: [healthcheck]
+
+- name: "Healthcheck | Display internal health response"
+  ansible.builtin.debug:
+    msg:
+      - "Internal endpoint: {{ healthcheck_url_internal }}"
+      - "Response: {{ internal_health.json | default(internal_health.content) }}"
+  tags: [healthcheck]
+
+# ============================================
+# LEVEL 3: Database connectivity
+# ============================================
+- name: "Healthcheck | Verify database connectivity (via app)"
+  ansible.builtin.assert:
+    that:
+      - internal_health.json.checks.database == "ok"
+    success_msg: "✓ Database connection: OK"
+    fail_msg: "✗ Database connection: FAILED"
+  when: internal_health.json is defined and internal_health.json.checks is defined
+  tags: [healthcheck]
+
+# ============================================
+# LEVEL 4: External HTTPS endpoint
+# ============================================
+- name: "Healthcheck | Test external HTTPS endpoint"
+  ansible.builtin.uri:
+    url: "{{ healthcheck_url_external }}"
+    method: GET
+    status_code: 200
+    return_content: yes
+    validate_certs: yes
+    timeout: "{{ healthcheck_timeout }}"
+  register: external_health
+  retries: "{{ healthcheck_retries }}"
+  delay: "{{ healthcheck_delay }}"
+  until: external_health.status == 200
+  tags: [healthcheck]
+
+# ============================================
+# LEVEL 5: SSL certificate validity
+# ============================================
+- name: "Healthcheck | Verify SSL certificate"
+  ansible.builtin.shell: |
+    echo | openssl s_client -connect {{ domain }}:443 -servername {{ domain }} 2>/dev/null \
+      | openssl x509 -noout -dates -subject -issuer
+  register: ssl_info
+  changed_when: false
+  tags: [healthcheck, ssl]
+
+- name: "Healthcheck | Display SSL info"
+  ansible.builtin.debug:
+    msg: "{{ ssl_info.stdout_lines }}"
+  tags: [healthcheck, ssl]
+
+# ============================================
+# LEVEL 6: Response time check
+# ============================================
+- name: "Healthcheck | Measure response time"
+  ansible.builtin.shell: |
+    curl -o /dev/null -s -w "%{time_total}" {{ healthcheck_url_external }}
+  register: response_time
+  changed_when: false
+  tags: [healthcheck, performance]
+
+- name: "Healthcheck | Display response time"
+  ansible.builtin.debug:
+    msg: "External response time: {{ response_time.stdout }}s"
+  tags: [healthcheck, performance]
+
+# ============================================
+# FINAL REPORT
+# ============================================
+- name: "Healthcheck | Generate final report"
+  ansible.builtin.debug:
+    msg:
+      - "================================"
+      - "ALL HEALTHCHECKS PASSED"
+      - "================================"
+      - "Container: healthy"
+      - "Internal: HTTP {{ internal_health.status }}"
+      - "External: HTTP {{ external_health.status }}"
+      - "Response time: {{ response_time.stdout }}s"
+      - "URL: {{ healthcheck_url_external }}"
+      - "================================"
+  tags: [healthcheck]

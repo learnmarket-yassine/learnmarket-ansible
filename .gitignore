@@ -1,0 +1,24 @@
+# Ansible
+*.retry
+.vault_password
+collections/
+/tmp/
+
+# Secrets en clair (jamais commit)
+vars/secrets-clear.yml
+*.pem
+*.key
+inventory/*/secrets.yml
+
+# OS
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Editor
+.vscode/
+.idea/
+
+# Logs
+*.log

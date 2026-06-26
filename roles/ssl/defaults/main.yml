@@ -1,0 +1,23 @@
+---
+# ============================================
+# SSL ROLE DEFAULTS
+# ============================================
+
+# Certbot installation
+certbot_venv_path: /opt/certbot
+certbot_binary_path: /usr/bin/certbot
+
+# Renewal config
+certbot_renewal_method: webroot  # Always use webroot (zero downtime)
+certbot_webroot_path: "{{ ssl_webroot_path }}"
+
+# Certificate paths
+certbot_cert_dir: "/etc/letsencrypt/live/{{ domain }}"
+certbot_fullchain: "{{ certbot_cert_dir }}/fullchain.pem"
+certbot_privkey: "{{ certbot_cert_dir }}/privkey.pem"
+certbot_renewal_conf: "/etc/letsencrypt/renewal/{{ domain }}.conf"
+
+# Renewal timer
+certbot_renewal_hour: "{{ ssl_renewal_hour | default('0,12') }}"
+certbot_renewal_minute: "0"
+certbot_renewal_random_delay_sec: 3600

@@ -1,0 +1,178 @@
+---
+# ============================================
+# ROLLBACK PLAYBOOK
+# ============================================
+# Manual rollback to a previous Docker image version
+# 
+# Usage:
+#   ansible-playbook -i inventory/dev playbooks/rollback.yml -e "rollback_tag=sha-abc1234"
+#   ansible-playbook -i inventory/production playbooks/rollback.yml -e "rollback_tag=v1.0.4"
+#
+# To list available images:
+#   ansible all -m shell -a "docker images {{ docker_image_namespace }}/{{ docker_image_name }}"
+
+- name: "Rollback | Revert to previous version"
+  hosts: webservers
+  gather_facts: true
+  become: false
+  
+  vars_files:
+    - ../vars/secrets.yml
+  
+  vars:
+    # Override the image tag to use for rollback
+    docker_image_tag: "{{ rollback_tag }}"
+  
+  pre_tasks:
+    - name: "Pre-flight | Verify rollback_tag parameter is provided"
+      ansible.builtin.fail:
+        msg: |
+          Missing required parameter: rollback_tag
+          
+          Usage:
+            ansible-playbook playbooks/rollback.yml -e "rollback_tag=<tag>"
+          
+          Available images on server:
+            ansible all -m shell -a "docker images {{ docker_image_namespace }}/{{ docker_image_name }}"
+      when: rollback_tag is not defined or rollback_tag == ""
+      tags: [always]
+    
+    # ============================================
+    # PROTECTION PRODUCTION
+    # ============================================
+    - name: "Pre-flight | Production rollback confirmation"
+      ansible.builtin.pause:
+        prompt: |
+          
+          WARNING: You are about to ROLLBACK PRODUCTION
+          
+          Environment: {{ env_name }}
+          Host: {{ inventory_hostname }}
+          Domain: {{ domain }}
+          
+          Current image: (will be checked)
+          Rolling back to: {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }}
+          
+          Type 'rollback' to confirm
+      register: prod_confirm
+      when: env_name == "production"
+      tags: [always]
+    
+    - name: "Pre-flight | Abort if not confirmed"
+      ansible.builtin.fail:
+        msg: "Rollback cancelled by user"
+      when:
+        - env_name == "production"
+        - prod_confirm.user_input | default('') != "rollback"
+      tags: [always]
+    
+    - name: "Pre-flight | Display rollback context"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "ROLLBACK - {{ env_name | upper }}"
+          - "================================"
+          - "Target image: {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }}"
+          - "Host: {{ inventory_hostname }}"
+          - "Domain: {{ domain }}"
+          - "================================"
+      tags: [always]
+    
+    # ============================================
+    # GET CURRENT STATE
+    # ============================================
+    - name: "Pre-flight | Get current running image"
+      ansible.builtin.shell: |
+        docker inspect --format='{% raw %}{{.Config.Image}}{% endraw %}' {{ project_name }}-api 2>/dev/null || echo "no-container"
+      register: current_image
+      become: true
+      become_user: ec2-user
+      changed_when: false
+      tags: [always]
+    
+    - name: "Pre-flight | Display current state"
+      ansible.builtin.debug:
+        msg: 
+          - "Current running image: {{ current_image.stdout }}"
+          - "Rolling back to: {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }}"
+      tags: [always]
+    
+    # ============================================
+    # CHECK ROLLBACK IMAGE EXISTS
+    # ============================================
+    - name: "Pre-flight | Verify rollback image exists locally OR on Docker Hub"
+      ansible.builtin.shell: |
+        # Check locally first
+        if docker image inspect {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }} >/dev/null 2>&1; then
+          echo "LOCAL"
+        else
+          # Try to pull from Docker Hub
+          if docker pull {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }} >/dev/null 2>&1; then
+            echo "PULLED"
+          else
+            echo "NOT_FOUND"
+          fi
+        fi
+      register: image_check
+      become: true
+      become_user: ec2-user
+      changed_when: image_check.stdout == "PULLED"
+      tags: [always]
+    
+    - name: "Pre-flight | Fail if rollback image not found"
+      ansible.builtin.fail:
+        msg: |
+          Rollback image not found: {{ docker_image_namespace }}/{{ docker_image_name }}:{{ rollback_tag }}
+          
+          Check available tags:
+            On server: ansible all -m shell -a "docker images {{ docker_image_namespace }}/{{ docker_image_name }}"
+            On Docker Hub: https://hub.docker.com/r/{{ docker_image_namespace }}/{{ docker_image_name }}/tags
+      when: image_check.stdout == "NOT_FOUND"
+      tags: [always]
+    
+    - name: "Pre-flight | Display image source"
+      ansible.builtin.debug:
+        msg: "Rollback image source: {{ 'Local cache' if image_check.stdout == 'LOCAL' else 'Pulled from Docker Hub' }}"
+      tags: [always]
+  
+  tasks:
+    # ============================================
+    # PERFORM ROLLBACK
+    # ============================================
+    - name: "Rollback | Deploy rollback image"
+      ansible.builtin.import_role:
+        name: app
+      tags: [rollback, app]
+    
+    # ============================================
+    # VALIDATE ROLLBACK
+    # ============================================
+    - name: "Rollback | Run healthcheck after rollback"
+      ansible.builtin.import_role:
+        name: healthcheck
+      tags: [verify, healthcheck]
+  
+  post_tasks:
+    - name: "Rollback | Get final running image"
+      ansible.builtin.shell: |
+        docker inspect --format='{% raw %}{{.Config.Image}}{% endraw %}' {{ project_name }}-api
+      register: final_image
+      become: true
+      become_user: ec2-user
+      changed_when: false
+      tags: [always]
+    
+    - name: "Rollback | Display success"
+      ansible.builtin.debug:
+        msg:
+          - "================================"
+          - "ROLLBACK SUCCESSFUL"
+          - "================================"
+          - "Previous: {{ current_image.stdout }}"
+          - "Current: {{ final_image.stdout }}"
+          - "URL: https://{{ domain }}{{ app_health_endpoint }}"
+          - "================================"
+          - ""
+          - "To go back forward, deploy normally:"
+          - "ansible-playbook deploy.yml"
+      tags: [always]

@@ -1,0 +1,27 @@
+---
+# utiliser restart au lieu de reload
+# car reload échoue souvent si PID file corrompu
+
+- name: restart nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted
+    daemon_reload: yes
+  become: true
+
+- name: reload nginx
+  block:
+    - name: try reload nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
+      become: true
+      register: reload_result
+      failed_when: false
+    
+    - name: fallback to restart if reload failed
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted
+      become: true
+      when: reload_result.failed | default(false)

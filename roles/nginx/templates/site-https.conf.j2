@@ -1,0 +1,138 @@
+# {{ ansible_managed }}
+# Production HTTPS config with rate limiting and security headers
+
+# ============================================
+# UPSTREAM BACKEND
+# ============================================
+upstream nestjs_backend {
+    server {{ nginx_backend_host }}:{{ nginx_backend_port }} max_fails=3 fail_timeout=30s;
+    keepalive {{ nginx_backend_keepalive }};
+}
+
+# ============================================
+# HTTP server (port 80) - redirect to HTTPS
+# ============================================
+server {
+    listen 80;
+    server_name {{ domain }};
+    
+    # Let's Encrypt validation (pour renewal)
+    location ^~ /.well-known/acme-challenge/ {
+        allow all;
+        root {{ nginx_acme_webroot }};
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+    
+    # Refuser les fichiers cachés
+    location ~ /\.(?!well-known) {
+        deny all;
+        return 404;
+    }
+    
+    # Tout le reste : redirect vers HTTPS
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ============================================
+# HTTPS server (port 443)
+# ============================================
+server {
+    listen 443 ssl;
+    server_name {{ domain }};
+    
+    # ============================================
+    # SSL CERTIFICATES
+    # ============================================
+    ssl_certificate {{ nginx_ssl_cert_path }};
+    ssl_certificate_key {{ nginx_ssl_key_path }};
+    
+    # ============================================
+    # SSL CONFIGURATION (Mozilla Intermediate)
+    # ============================================
+    ssl_protocols {{ ssl_protocols }};
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    
+    # ============================================
+    # LOGGING
+    # ============================================
+    access_log {{ nginx_log_dir }}/{{ project_name }}-access.log main;
+    error_log {{ nginx_log_dir }}/{{ project_name }}-error.log warn;
+    
+    # ============================================
+    # SECURITY HEADERS
+    # ============================================
+{% for header in nginx_security_headers %}
+    add_header {{ header }};
+{% endfor %}
+    
+    # ============================================
+    # CONNECTION LIMITS
+    # ============================================
+    limit_conn conn_limit {{ nginx_max_connections_per_ip }};
+    
+    # ============================================
+    # HEALTHCHECK (no rate limit, no logging)
+    # ============================================
+    location = {{ app_health_endpoint }} {
+        proxy_pass http://nestjs_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        access_log off;
+    }
+    
+    # ============================================
+    # AUTH ENDPOINTS (strict rate limiting)
+    # ============================================
+    location ~ ^/api/v1/auth/(login|signup|forgot-password|reset-password|verify-email) {
+        limit_req zone=auth_limit burst={{ nginx_rate_limit_burst_auth }} nodelay;
+        
+        proxy_pass http://nestjs_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    
+    # ============================================
+    # API ENDPOINTS (rate limited)
+    # ============================================
+    location /api/ {
+        limit_req zone=api_limit burst={{ nginx_rate_limit_burst_api }} nodelay;
+        
+        proxy_pass http://nestjs_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        
+        # WebSocket support (for future Socket.io)
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection 'upgrade';
+        proxy_cache_bypass $http_upgrade;
+    }
+    
+    # ============================================
+    # ROOT (catch-all)
+    # ============================================
+    location / {
+        limit_req zone=api_limit burst={{ nginx_rate_limit_burst_api }} nodelay;
+        
+        proxy_pass http://nestjs_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
